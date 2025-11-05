@@ -2,10 +2,13 @@ import os
 import subprocess
 import sys
 import time
+import json  # 添加 json 模块导入
 import traceback
+import requests
+import re  # 添加正则表达式模块导入
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
-import subprocess
+
 # 选择文件对话框
 try:
     import tkinter as tk
@@ -21,9 +24,13 @@ except Exception:
 
 # 配置
 SUFFIX = " 白话文"
-OLLAMA_CMD = "ollama"  # 本机 ollama CLI
+OLLAMA_HOST = "http://localhost:11434"  # 改为实际的 ollama 服务器地址
 MODEL = "deepseek-r1"
-INSTRUCTION = "请帮我把文言文翻译成为白话文，以达到通俗易懂。"
+INSTRUCTION = (
+    "你是一个文言文到现代白话文的翻译器。"
+    " 请直接输出翻译结果，不要有思考过程，不要解释，不要摘要。"
+    " 保持简洁、直译为主、通俗易懂。"
+)
 
 # helper: 解析段落样式名得到 heading level
 def heading_level(paragraph):
@@ -42,57 +49,111 @@ def heading_level(paragraph):
 
 
 def call_ollama_stream(prompt):
+    """通过 REST API 调用 ollama"""
     full_prompt = f"{INSTRUCTION}\n\n原文：\n{prompt}"
-
-    proc = subprocess.Popen(
-        [OLLAMA_CMD, "run", MODEL],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-    )
-
-    proc.stdin.write(full_prompt)
-    proc.stdin.close()
-
-    # 边运行边打印（不会触发 timeout）
-    for line in proc.stdout:
-        print(line, end="")  # 或累积到结果里
-
-    proc.wait()
-
-def call_ollama(prompt, timeout=600):
-    full_prompt = f"{INSTRUCTION}\n\n原文：\n{prompt}"
+    
+    headers = {
+        "Content-Type": "application/json"
+    }
+    
+    data = {
+        "model": MODEL,
+        "prompt": full_prompt,
+        "stream": True,
+        "options": {
+            "temperature": 0.1,  # 降低随机性，使输出更确定
+            "top_p": 0.9
+        }
+    }
+    
     try:
-        proc = subprocess.run(
-            [OLLAMA_CMD, "run", MODEL],
-            input=full_prompt,        # ✅ 改这里
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+        # 使用 stream=True 来流式获取响应
+        response = requests.post(
+            f"{OLLAMA_HOST}/api/generate",
+            headers=headers,
+            json=data,
+            stream=True
         )
-    except FileNotFoundError:
-        raise RuntimeError("未找到 ollama 可执行程序，请确保已安装并在 PATH 中。")
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("调用 ollama 超时。")
+        
+        if response.status_code != 200:
+            raise RuntimeError(f"API 调用失败: {response.text}")
+        
+        # 收集输出
+        result = []
+        for line in response.iter_lines(decode_unicode=True):
+            if not line:
+                continue
+            # 解析 JSON 响应
+            try:
+                resp = json.loads(line)
+                if "response" in resp:
+                    chunk = resp["response"]
+                    # 直接添加到结果中
+                    result.append(chunk)
+            except json.JSONDecodeError:
+                continue
+        
+        # 将所有结果合并为一个字符串
+        full_output = "".join(result)
+        # 使用正则表达式去掉 <think> 包裹的内容
+        cleaned_output = re.sub(r'<think>.*?</think>', '', full_output, flags=re.DOTALL).strip()
+        
+        return cleaned_output
+        
+    except requests.exceptions.RequestException as e:
+        raise RuntimeError(f"调用 Ollama API 失败: {str(e)}")
 
-    if proc.returncode != 0:
-        raise RuntimeError(f"调用 ollama 失败: {proc.stderr.strip()}")
-    return proc.stdout.strip()
+# def call_ollama(prompt, timeout=600):
+#     full_prompt = f"{INSTRUCTION}\n\n原文：\n{prompt}"
+#     try:
+#         proc = subprocess.run(
+#             [OLLAMA_CMD, "run", MODEL],
+#             input=full_prompt,        # ✅ 改这里
+#             capture_output=True,
+#             text=True,
+#             timeout=timeout,
+#         )
+#     except FileNotFoundError:
+#         raise RuntimeError("未找到 ollama 可执行程序，请确保已安装并在 PATH 中。")
+#     except subprocess.TimeoutExpired:
+#         raise RuntimeError("调用 ollama 超时。")
+
+#     if proc.returncode != 0:
+#         raise RuntimeError(f"调用 ollama 失败: {proc.stderr.strip()}")
+#     return proc.stdout.strip()
 
 
-def translate_paragraphs(paragraph_texts, pause=0.5):
-    results = []
-    for txt in paragraph_texts:
-        if not txt.strip():
-            results.append("")
-            continue
-        print("\n开始翻译段落：", txt)
-        out = call_ollama_stream(txt)
-        results.append(out)
-        time.sleep(pause)
-    return results
+# 把整个 h4 下的内容一次性发送给模型并返回分段结果
+def translate_section(paragraph_texts, pause=0.5):
+    # 移除 None 并保留原始空字符串以保序
+    paras = [p if p is not None else "" for p in paragraph_texts]
+    joined = "\n\n".join(paras).strip()
+    if not joined:
+        # 整个章节为空，则返回与原段落数量对应的空段占位
+        return [""] * len(paragraph_texts)
+
+    print("\n开始翻译整章（一次性调用 ollama）：")
+    out = call_ollama_stream(joined)
+    time.sleep(pause)
+
+    # 将模型输出按空行分段为段落；若无法分割，则作为单段返回
+    parts = [p.strip() for p in out.split("\n\n") if p.strip()]
+    if not parts:
+        return [out.strip()] if out.strip() else [""]
+
+    return parts
+
+# def translate_paragraphs(paragraph_texts, pause=0.5):
+#     results = []
+#     for txt in paragraph_texts:
+#         if not txt.strip():
+#             results.append("")
+#             continue
+#         print("\n开始翻译段落：", txt)
+#         out = call_ollama_stream(txt)
+#         results.append(out)
+#         time.sleep(pause)
+#     return results
 
 # 解析输入文档：收集文档开头（在第一个 h4 之前）和所有 h4 章节
 def parse_input_h4_sections(input_path):
@@ -114,7 +175,8 @@ def parse_input_h4_sections(input_path):
     while i < len(paragraphs):
         p = paragraphs[i]
         lvl = heading_level(p)
-        if lvl == 3:
+        # 改为检测第 4 级标题（h4）
+        if lvl == 4:
             heading_text = p.text or ""
             i += 1
             paras = []
@@ -122,7 +184,7 @@ def parse_input_h4_sections(input_path):
             while i < len(paragraphs):
                 q = paragraphs[i]
                 qlvl = heading_level(q)
-                if qlvl == 3:
+                if qlvl == 4:
                     break
                 paras.append(q.text or "")
                 i += 1
@@ -145,7 +207,8 @@ def is_section_done_in_output(output_path, section_heading):
     i = 0
     while i < len(paras):
         p = paras[i]
-        if heading_level(p) == 3 and (p.text or "").strip() == (section_heading or "").strip():
+        # 改为检测第 4 级标题（h4）
+        if heading_level(p) == 4 and (p.text or "").strip() == (section_heading or "").strip():
             # look ahead for next non-heading paragraph
             j = i + 1
             while j < len(paras):
@@ -204,7 +267,7 @@ def main():
     # remaining count
     remaining = sum(1 for d in done_flags if not d)
     if remaining == 0:
-        print("没有未完成的三级章节要翻译。输出文档:", output_path)
+        print("没有未完成的四级章节要翻译。输出文档:", output_path)
         return
 
     print(f"输入: {input_path}")
@@ -235,10 +298,10 @@ def main():
                 # 已完成，跳过
                 continue
             # 在输出中添加此章节标题（避免重复：如果输出中已存在同名 h4 且无内容，仍添加一个新的标题以写入翻译）
-            out_doc.add_heading(section['heading'] or "", level=3)
-            # 翻译段落（逐段）
+            out_doc.add_heading(section['heading'] or "", level=4)
+            # 一次性翻译该章节下所有段落
             try:
-                translated = translate_paragraphs(section['paras'])
+                translated = translate_section(section['paras'])
             except KeyboardInterrupt:
                 print("\n用户中断（在调用模型时）。保存已完成部分并退出。")
                 out_doc.save(output_path)
@@ -250,14 +313,19 @@ def main():
                 # 写入原始段落以占位，或选择继续（这里写入空段以便标记）
                 for _ in section['paras']:
                     out_doc.add_paragraph("")  # 占位空段
-                out_doc.save(output_path)
+                out_doc.save(output_path)  # 保存失败情况
                 if pbar:
                     pbar.update(1)
                 continue
 
-            # 写入翻译后的段落，完成后保存
-            for t in translated:
-                out_doc.add_paragraph(t)
+            # 写入翻译后的段落，完成后保存（每处理完一个 h4 即保存）
+            if translated:
+                for t in translated:
+                    out_doc.add_paragraph(t)
+            else:
+                # 保持占位，避免丢失顺序
+                for _ in section['paras']:
+                    out_doc.add_paragraph("")
             out_doc.save(output_path)
 
             if pbar:
