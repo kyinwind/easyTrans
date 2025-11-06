@@ -25,11 +25,30 @@ except Exception:
 # 配置
 SUFFIX = " 白话文"
 OLLAMA_HOST = "http://localhost:11434"  # 改为实际的 ollama 服务器地址
-MODEL = "deepseek-r1"
+MODEL = "deepseek-r1:8b"
+#MODEL = "qwen3:8b"
+# INSTRUCTION = (
+# '''你是一个文言文到现代白话文的翻译器，需严格按照以下要求执行翻译任务：
+# 输出要求：直接输出翻译结果，不进行任何解释、摘要或附加说明。确保译文简洁、直译为主、通俗易懂，适合通过TTS朗读。
+# 内容完整性：
+# 不可跳过、删减或添加原文中的任何内容。
+# 确保每一句原文都有对应的翻译，不遗漏任何信息。
+# 表达方式：
+# 译文需贴近现代白话文的表达习惯，避免使用文言文句式和词汇。
+# 保持口语化风格，确保朗读时自然流畅。
+# 人名处理：
+# 文言文中习惯用单字称呼人名（如释道安简称为“安”，佛图澄简称为“澄”），翻译时需补全为全名（如“释道安”“佛图澄”），以避免歧义。
+# 格式要求：
+# 译文后不可加括号附上原文，确保译文简洁且适合朗读。'''
+# )
+
 INSTRUCTION = (
-    "你是一个文言文到现代白话文的翻译器。"
-    " 请直接输出翻译结果，不要有思考过程，不要解释，不要摘要。"
-    " 保持简洁、直译为主、通俗易懂。"
+'''你是一个文言文到现代白话文的翻译器，需严格按照以下要求执行翻译任务：
+翻译要求：
+1. 完全逐句对应，不得意译或总结。
+2. 不得省略任何内容。
+3. 用简体中文翻译。文需贴近现代白话文的表达习惯，避免使用文言文句式和词汇
+4. 保留人名、典故、地名。文言文中习惯用单字称呼人名（如释道安简称为“安”，佛图澄简称为“澄”），翻译时需补全为全名（如“释道安”“佛图澄”），以避免歧义。'''
 )
 
 # helper: 解析段落样式名得到 heading level
@@ -123,20 +142,81 @@ def call_ollama_stream(prompt):
 #     return proc.stdout.strip()
 
 
+def split_text_by_punctuation(text, max_length=500):
+    """按标点符号拆分文本，确保句子完整性"""
+    # 如果文本长度小于最大长度，直接返回
+    if len(text) <= max_length:
+        return [text]
+    
+    # 使用正则表达式找到完整的句子
+    # 匹配到句子末尾的标点符号，包括句子内容
+    pattern = r'[^，。！？,\.!?；;：:\n]+[，。！？,\.!?；;：:\n]'
+    sentences = re.finditer(pattern, text)
+    
+    result = []
+    current_chunk = []
+    current_length = 0
+    
+    for sentence in sentences:
+        sent = sentence.group()
+        sent_length = len(sent)
+        
+        # 如果当前块加上新句子不超过最大长度
+        if current_length + sent_length <= max_length:
+            current_chunk.append(sent)
+            current_length += sent_length
+        else:
+            # 如果当前块非空，加入结果列表
+            if current_chunk:
+                result.append(''.join(current_chunk))
+            # 开启新的块
+            current_chunk = [sent]
+            current_length = sent_length
+    
+    # 处理最后一个块
+    if current_chunk:
+        result.append(''.join(current_chunk))
+    
+    # 处理可能的剩余文本（没有标点符号结尾的部分）
+    last_end = sum(len(x) for x in result)
+    remaining = text[last_end:].strip()
+    if remaining:
+        result.append(remaining)
+    
+    return result
+
 # 把整个 h4 下的内容一次性发送给模型并返回分段结果
-def translate_section(paragraph_texts, pause=0.5):
+def translate_section(paragraph_texts, pause=0.5, max_chars=1000):
+    """翻译章节内容，对超长文本进行分段处理"""
     # 移除 None 并保留原始空字符串以保序
     paras = [p if p is not None else "" for p in paragraph_texts]
     joined = "\n\n".join(paras).strip()
     if not joined:
-        # 整个章节为空，则返回与原段落数量对应的空段占位
         return [""] * len(paragraph_texts)
 
-    print("\n开始翻译整章（一次性调用 ollama）：")
-    out = call_ollama_stream(joined)
-    time.sleep(pause)
+    # 检查总字数
+    total_chars = len(joined)
+    if total_chars <= max_chars:
+        # 如果字数在限制范围内，直接翻译
+        print(f"\n开始翻译整章（字数：{total_chars}）：")
+        out = call_ollama_stream(joined)
+        time.sleep(pause)
+    else:
+        # 超过字数限制，需要分段处理
+        print(f"\n文本较长（{total_chars}字），进行分段翻译：")
+        chunks = split_text_by_punctuation(joined)
+        translated_chunks = []
+        
+        for i, chunk in enumerate(chunks, 1):
+            print(f"\n翻译第 {i}/{len(chunks)} 段（{len(chunk)}字）：\n{chunk}\n")
+            chunk_result = call_ollama_stream(chunk)
+            translated_chunks.append(chunk_result)
+            time.sleep(pause)
+        
+        # 合并所有翻译结果
+        out = "\n\n".join(translated_chunks)
 
-    # 将模型输出按空行分段为段落；若无法分割，则作为单段返回
+    # 将翻译结果分段
     parts = [p.strip() for p in out.split("\n\n") if p.strip()]
     if not parts:
         return [out.strip()] if out.strip() else [""]
